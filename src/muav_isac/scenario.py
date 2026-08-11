@@ -242,6 +242,48 @@ def sum_rate(
     return float(net.p.tau * R.sum())
 
 
+# --------------------------------------------------------------------------
+# Single-position helpers (used by the DDPG trajectory environment)
+# --------------------------------------------------------------------------
+def comm_channels_at(net: Network, uav_xy: np.ndarray, uav_H: np.ndarray) -> np.ndarray:
+    """Communication channels from every UAV to every user at one position set.
+
+    ``uav_xy``: (U, 2); ``uav_H``: (U,). Returns h of shape (U, V, M).
+    """
+    p = net.p
+    U, V, M = p.U, net.V, p.M
+    h = np.empty((U, V, M), dtype=complex)
+    for u in range(U):
+        for v in range(V):
+            h[u, v] = ch.comm_channel(p, uav_xy[u], net.user_xy[v], float(uav_H[u]), net.g_nlos[u, v])
+    return h
+
+
+def slot_sum_rate(
+    net: Network, h_uvm: np.ndarray, g_beams: dict, i_beams: dict
+) -> float:
+    """Sum rate (with tau) at one slot, given channels ``h_uvm`` (U, V, M).
+
+    ``g_beams[(u, lv)]`` / ``i_beams[(u, lt)]`` are single-slot (M,) vectors.
+    """
+    p = net.p
+    total = 0.0
+    for v in range(net.V):
+        su, lv = net.user_local(v)
+        h_cross = h_uvm[:, v]                                  # (U, M)
+        signal = rate_mod.received_power_vec(h_cross[su], g_beams[(su, lv)])
+        interf = 0.0
+        for uu in range(p.U):
+            for lu, _gv in enumerate(net.user_of_uav[uu]):
+                if uu == su and lu == lv:
+                    continue
+                interf += rate_mod.received_power_vec(h_cross[uu], g_beams[(uu, lu)])
+            for lt, _k in enumerate(net.target_of_uav[uu]):
+                interf += rate_mod.received_power_vec(h_cross[uu], i_beams[(uu, lt)])
+        total += rate_mod.rate(signal, interf, p.sigma2)
+    return p.tau * total
+
+
 def crb_table(net: Network, snap: ChannelSnapshot, i_beams: dict) -> dict:
     """CRB(phi) per (u, local target lt, slot n) -> {(u, lt): (N,)} in [rad^2]."""
     p = net.p
