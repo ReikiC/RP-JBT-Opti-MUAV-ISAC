@@ -40,8 +40,12 @@ class Params:
     fc: float = 2.0e9                # carrier frequency [Hz]                (inferred)
     d_ant_over_lambda: float = 0.5   # antenna spacing / wavelength          (inferred, λ/2)
     kappa: float = 0.1               # sensing NLoS factor                    (inferred)
-    sigma2_dBm: float = -94.0        # AWGN power [dBm]                       (inferred)
-    # = -174 dBm/Hz (thermal) + 10*log10(B=10 MHz) + 10 dB NF  -> -94 dBm.
+    sigma2_dBm: float = -80.0        # AWGN power [dBm]                       (inferred)
+    # ISAC wideband: -174 dBm/Hz + 10*log10(B~250 MHz) + 10 dB NF ≈ -80 dBm.
+    # The paper omits bandwidth; a wide bandwidth is needed so that 60 dBm sits in
+    # the noise-limited regime (giving the paper's "rate increases with Pmax"
+    # trend). At -94 dBm (10 MHz) the system is interference-limited and the rate
+    # is flat in Pmax. See scripts/fig1d_noise_floor.py for this mechanism.
 
     # ------------------------------------------------------------------
     # Sensing (Table I)

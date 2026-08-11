@@ -3,11 +3,16 @@
 Runs the full BCD (FP beamforming + DDPG trajectory) for Pmax in {60, 70, 80} dBm
 (the three curves of paper Fig.1c; Pmax is omitted from the paper's Table I, and
 these are the values its convergence figure uses) and plots the sum rate vs. BCD
-iteration. Expected: ~6 iterations to a stationary point, higher Pmax -> higher
-rate, sum rate in the 70-90 bps/Hz range (paper Fig.1c).
+iteration. Expected: convergence within ~6 iterations, higher Pmax -> higher
+rate (paper Fig.1c).
+
+With ``bf_iters=1`` the FP block does ONE inner step per outer iteration, so the
+FP converges *across* outer iterations -- this is what produces the multi-iteration
+monotone convergence curve (with ``bf_iters`` large the FP fully converges in
+iteration 0 and the curve is flat from the start).
 
 Usage:
-    uv run python scripts/fig1c_convergence.py [--N 20] [--max-iter 6] [--ddpg-episodes 150]
+    uv run python scripts/fig1c_convergence.py [--N 16] [--max-iter 8] [--ddpg-episodes 100]
 
 Runtime scales with N (slots) and iteration counts. Defaults are a moderate
 config (~minutes); raise N / ddpg-episodes for publication-quality runs.
@@ -46,9 +51,9 @@ def dbm_to_w(dbm: float) -> float:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--N", type=int, default=16)
-    ap.add_argument("--max-iter", type=int, default=6)
-    ap.add_argument("--bf-iters", type=int, default=5)
-    ap.add_argument("--ddpg-episodes", type=int, default=120)
+    ap.add_argument("--max-iter", type=int, default=8)
+    ap.add_argument("--bf-iters", type=int, default=1)
+    ap.add_argument("--ddpg-episodes", type=int, default=100)
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
 

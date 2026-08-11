@@ -25,8 +25,7 @@ UAV-ISAC 文献的典型值替代，并在 [`src/muav_isac/config.py`](src/muav_
 |---|---|---|
 | 载波频率 / 波长 | 2 GHz / λ=0.15 m | sub-6GHz，与 M=3 小阵列匹配 |
 | 天线间距 | λ/2 | 标准半波长 |
-| 带宽 | 10 MHz | 文献典型 10–100 MHz |
-| 噪声功率 σ² | **−94 dBm** | N0=−174 dBm/Hz + 10·log₁₀(10 MHz) + 10 dB NF |
+| **带宽 / 噪声功率 σ²** | **~250 MHz / −80 dBm** | ISAC 宽带；N0=−174 dBm/Hz + 10·log₁₀(B) + 10 dB NF |
 | **功率预算 Pmax** | **70 dBm (10 kW)** | 论文 Fig.1(c) 扫描 {60, 70, 80} dBm；70 为默认（Table I 未列） |
 | 时隙数 N / 周期 T | 60 / 60 s | a_max·τ=20 m，适配 500 m 场景 |
 | 感知 NLoS 因子 κ | 0.1 | NLoS 回波远弱于 LoS |
@@ -35,15 +34,21 @@ UAV-ISAC 文献的典型值替代，并在 [`src/muav_isac/config.py`](src/muav_
 因此**复现数值无法精确匹配原图**（参数缺失 + RL 随机性），但**趋势和量级**可复现：
 
 - **Fig.1(b)**：和速率随 CRB 阈值放松而上升；proposed > BFWOT > TWOBF
-- **Fig.1(c)**：~6 次 BCD 迭代收敛；Pmax 越大速率越高（扫描 {60, 70, 80} dBm）
+- **Fig.1(c)**：~4 次 BCD 迭代收敛；Pmax 越大速率越高（{60,70,80} dBm → 77/86/92 bps/Hz，论文 70–90）
 - **Fig.1(a)**：DDPG 轨迹比 A2C 更贴近用户
+- **Fig.1(d)**（本项目新增，非论文原图）：揭示噪声底/带宽对"功率-速率"趋势的影响
+
+> **噪声底的选择（关键）**：论文未给带宽。若取窄带（10 MHz → σ²=−94 dBm），
+> 60 dBm 已落入干扰受限区——FP 的和速率最大化会丢弃约一半弱用户（强信道集中），
+> 功率增大反而用户数下降，**和速率对 Pmax 几乎不变**。取宽带（~250 MHz →
+> σ²=−80 dBm）时 60 dBm 处于噪声受限区，有上行空间，**速率随功率单调上升**，
+> 与论文 Fig.1(c) 趋势一致。详见 [`scripts/fig1d_noise_floor.py`](scripts/fig1d_noise_floor.py)。
 
 > **数值稳定性注记**：Pmax 达 60–80 dBm 时，噪声归一化后的信号 `Tr(HG)~|h|²P/σ²`
 > 可达 ~1e6，超出 SCS 求解器（eps=1e-3）可分辨范围。FP 求解器内做了两层 SINR-
 > 不变的等价缩放（数据 `HH/=Pmax·mean_trace` + 求解变量 `G̃=G/Pmax`），保证
-> 60–80 dBm 全程不崩、速率随功率单调上升。详见
-> [`beamforming/comm.py`](src/muav_isac/beamforming/comm.py) 与
-> [`beamforming/sensing.py`](src/muav_isac/beamforming/sensing.py)。
+> 60–80 dBm 全程不崩。详见 [`beamforming/comm.py`](src/muav_isac/beamforming/comm.py)
+> 与 [`beamforming/sensing.py`](src/muav_isac/beamforming/sensing.py)。
 
 ---
 
@@ -62,10 +67,11 @@ uv sync
 # 2. 跑单元测试
 uv run pytest
 
-# 3. 生成三张图（写入 results/）
+# 3. 生成图（写入 results/）
 uv run python scripts/fig1c_convergence.py   # 最快，先验证收敛
 uv run python scripts/fig1b_rate_vs_crb.py
 uv run python scripts/fig1a_trajectories.py
+uv run python scripts/fig1d_noise_floor.py   # 噪声底机制（本项目新增）
 ```
 
 ## 项目结构

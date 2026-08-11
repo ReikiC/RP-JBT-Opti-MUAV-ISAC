@@ -24,17 +24,35 @@ from .trajectory.ddpg import train_ddpg
 from .trajectory.env import TrajectoryEnv
 
 
-def _mrt_beams(net: Network, snap, per_beam_power: float) -> dict:
-    """Comm beam aligned to the serving channel (no FP), equal power per user."""
+def _mrt_beams(net: Network, snap, per_beam_power) -> dict:
+    """Comm beam aligned to the serving channel (no FP), equal power per user.
+
+    ``per_beam_power`` is the *total* comm transmit power per UAV, broadcastable
+    to (U, N): a scalar (same power everywhere), a (U,) vector (per-UAV, constant
+    over slots), or a (U, N) array (per-UAV per-slot). It is split equally across
+    that UAV's served users, so each user's beam carries ``per_beam_power / V_u``.
+    """
     p = net.p
+    power = np.broadcast_to(np.asarray(per_beam_power, dtype=float), (p.U, p.N))
     g = {}
     for u in range(p.U):
-        per = per_beam_power / max(net.Vu_list[u], 1)
+        per_user = power[u] / max(net.Vu_list[u], 1)           # (N,)
         for lv, v in enumerate(net.user_of_uav[u]):
             h = snap.h[u, v]                                   # (N, M)
-            nrm = np.linalg.norm(h, axis=1, keepdims=True)
-            g[(u, lv)] = (h / np.maximum(nrm, 1e-12)) * np.sqrt(per)
+            nrm = np.linalg.norm(h, axis=1, keepdims=True)     # (N, 1)
+            g[(u, lv)] = (h / np.maximum(nrm, 1e-12)) * np.sqrt(per_user)[:, None]
     return g
+
+
+def _sensing_power(net: Network, i_beams: dict) -> np.ndarray:
+    """Per-UAV per-slot sensing transmit power ||i_{u,lt}[n]||^2 summed over
+    targets, shape (U, N). Used to size the comm beam to the *remaining* budget."""
+    p = net.p
+    out = np.zeros((p.U, p.N))
+    for u in range(p.U):
+        for lt, _k in enumerate(net.target_of_uav[u]):
+            out[u] += (np.abs(i_beams[(u, lt)]) ** 2).sum(axis=1)   # sum over M -> (N,)
+    return out
 
 
 def twobf(
@@ -43,20 +61,28 @@ def twobf(
     *,
     max_iter: int = 4,
     ddpg_episodes: int = 300,
-    comm_power: float = 0.1,
     reward_scale: float = 10.0,
     seed: int = 0,
     verbose: bool = False,
 ) -> BCDResult:
-    """Trajectory-optimized, heuristic (non-FP) beamforming."""
+    """Trajectory-optimized, heuristic (non-FP) beamforming.
+
+    The comm beam is maximum-ratio (no FP interference management) but uses the
+    *full remaining power budget* ``Pmax - sensing_power`` per UAV per slot -- so
+    the gap to the proposed method reflects the loss from skipping FP beamforming,
+    not an artificial power cap. (An earlier version hardcoded 0.1 W = 20 dBm,
+    which against a 70 dBm budget left TWOBF starved and near rate-0.)
+    """
+    p = net.p
     traj = init_traj.copy() if init_traj is not None else sc.init_trajectory(net)
     rate_history: list[float] = []
     best = {"rate": -np.inf, "traj": traj.copy(), "g": None, "i": None}
 
     for it in range(max_iter):
         snap = sc.compute_channels(net, traj)
-        g = _mrt_beams(net, snap, comm_power)
         i = _crb_feasible_beams(net, snap)        # naive but CRB-feasible sensing
+        comm_power = np.maximum(p.Pmax_W - _sensing_power(net, i), 1e-6)  # (U, N)
+        g = _mrt_beams(net, snap, comm_power)     # MRT comm on the remaining budget
         rate = sc.sum_rate(net, snap, g, i)
         rate_history.append(rate)
         if rate > best["rate"]:
