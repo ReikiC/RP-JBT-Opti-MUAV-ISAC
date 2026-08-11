@@ -26,16 +26,24 @@ UAV-ISAC 文献的典型值替代，并在 [`src/muav_isac/config.py`](src/muav_
 | 载波频率 / 波长 | 2 GHz / λ=0.15 m | sub-6GHz，与 M=3 小阵列匹配 |
 | 天线间距 | λ/2 | 标准半波长 |
 | 带宽 | 10 MHz | 文献典型 10–100 MHz |
-| 噪声功率 σ² | −110 dBm | N0=−174 dBm/Hz + B + NF |
+| 噪声功率 σ² | **−94 dBm** | N0=−174 dBm/Hz + 10·log₁₀(10 MHz) + 10 dB NF |
+| **功率预算 Pmax** | **70 dBm (10 kW)** | 论文 Fig.1(c) 扫描 {60, 70, 80} dBm；70 为默认（Table I 未列） |
 | 时隙数 N / 周期 T | 60 / 60 s | a_max·τ=20 m，适配 500 m 场景 |
 | 感知 NLoS 因子 κ | 0.1 | NLoS 回波远弱于 LoS |
-| CRB 阈值 Γ | 对数扫描 1e-6.5 ~ 1e-3 rad² | Fig.1(b) 横轴 |
+| CRB 阈值 Γ | 默认 1e-5；Fig.1(b) 对数扫描 1e-6.5 ~ 1e-3 rad² | Fig.1(b) 横轴 |
 
 因此**复现数值无法精确匹配原图**（参数缺失 + RL 随机性），但**趋势和量级**可复现：
 
 - **Fig.1(b)**：和速率随 CRB 阈值放松而上升；proposed > BFWOT > TWOBF
-- **Fig.1(c)**：~6 次 BCD 迭代收敛；功率越大速率越高
+- **Fig.1(c)**：~6 次 BCD 迭代收敛；Pmax 越大速率越高（扫描 {60, 70, 80} dBm）
 - **Fig.1(a)**：DDPG 轨迹比 A2C 更贴近用户
+
+> **数值稳定性注记**：Pmax 达 60–80 dBm 时，噪声归一化后的信号 `Tr(HG)~|h|²P/σ²`
+> 可达 ~1e6，超出 SCS 求解器（eps=1e-3）可分辨范围。FP 求解器内做了两层 SINR-
+> 不变的等价缩放（数据 `HH/=Pmax·mean_trace` + 求解变量 `G̃=G/Pmax`），保证
+> 60–80 dBm 全程不崩、速率随功率单调上升。详见
+> [`beamforming/comm.py`](src/muav_isac/beamforming/comm.py) 与
+> [`beamforming/sensing.py`](src/muav_isac/beamforming/sensing.py)。
 
 ---
 

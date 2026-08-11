@@ -64,7 +64,8 @@ def _sensing_interference(net: Network, HH: np.ndarray, n: int, i_beams: dict) -
 
 
 def _signal_and_interf(
-    net: Network, HH: np.ndarray, n: int, Gslot: dict, interf_I_v: np.ndarray
+    net: Network, HH: np.ndarray, n: int, Gslot: dict, interf_I_v: np.ndarray,
+    noise_floor: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Per-user (signal S_v, total interference+noise Theta_v) at slot n."""
     p = net.p
@@ -78,7 +79,7 @@ def _signal_and_interf(
                 if uu == su and lu == lv:
                     continue
                 inter_g[v] += np.real(np.trace(HH[uu, v, n] @ Gslot[(uu, lu)]))
-    Theta = inter_g + interf_I_v + 1.0          # noise-normalized (sigma2 -> 1)
+    Theta = inter_g + interf_I_v + noise_floor   # noise-normalized (sigma2 -> noise_floor)
     return S, Theta
 
 
@@ -93,41 +94,46 @@ def _solve_slot(
     lam: float,
     solver: str,
     solver_kwargs: dict | None = None,
+    noise_floor: float = 1.0,
 ) -> dict | None:
     """Convex G-update at slot n (all UAVs jointly). Returns {(u, lv): G} or None."""
     p = net.p
     M = p.M
-    Gvar = {(u, lv): cp.Variable((M, M), hermitian=True)
-            for u in range(p.U) for lv in range(net.Vu_list[u])}
+    Pw = p.Pmax_W
+    # Unit-budget variable G̃ (= G / Pw) keeps the solver variable O(1) at high Pmax.
+    # cvxpy folds the Pw scalar into the trace coefficients, so SCS sees O(1) data
+    # AND an O(1) variable instead of a 1e5-Watt variable with 1e-5-scaled data.
+    Gtilde = {(u, lv): cp.Variable((M, M), hermitian=True)
+              for u in range(p.U) for lv in range(net.Vu_list[u])}
 
     obj = 0.0
     for v in range(net.V):
         su, lv = net.user_local(v)
-        S = cp.real(cp.trace(HH[su, v, n] @ Gvar[(su, lv)]))
+        S = Pw * cp.real(cp.trace(HH[su, v, n] @ Gtilde[(su, lv)]))
         interf = 0.0
         for uu in range(p.U):
             for lu, _gv in enumerate(net.user_of_uav[uu]):
                 if uu == su and lu == lv:
                     continue
-                interf = interf + cp.real(cp.trace(HH[uu, v, n] @ Gvar[(uu, lu)]))
-        P_v = S + interf + interf_I_v[v] + 1.0   # noise-normalized
+                interf = interf + Pw * cp.real(cp.trace(HH[uu, v, n] @ Gtilde[(uu, lu)]))
+        P_v = S + interf + interf_I_v[v] + noise_floor   # noise-normalized
         coeff = 2.0 * psi[v] * np.sqrt(p.tau * (1.0 + chi[v]))
         obj = obj + coeff * cp.sqrt(S) - (psi[v] ** 2) * P_v
 
     for u in range(p.U):
-        trG = sum(cp.real(cp.trace(Gvar[(u, lv)])) for lv in range(net.Vu_list[u]))
-        obj = obj - lam * p.tau * trG
+        trGt = sum(cp.real(cp.trace(Gtilde[(u, lv)])) for lv in range(net.Vu_list[u]))
+        obj = obj - lam * p.tau * Pw * trGt
 
-    cons = [G >> 0 for G in Gvar.values()]
+    cons = [Gt >> 0 for Gt in Gtilde.values()]
     for u in range(p.U):
-        trG = sum(cp.real(cp.trace(Gvar[(u, lv)])) for lv in range(net.Vu_list[u]))
-        cons.append(trG <= p.Pmax_W - sensing_pwr_u[u])
+        trGt = sum(cp.real(cp.trace(Gtilde[(u, lv)])) for lv in range(net.Vu_list[u]))
+        cons.append(Pw * trGt <= p.Pmax_W - sensing_pwr_u[u])
 
     prob = cp.Problem(cp.Maximize(obj), cons)
     prob.solve(solver=solver, **(solver_kwargs if solver_kwargs is not None else DEFAULT_SOLVER_KWARGS))
     if prob.status not in ("optimal", "optimal_inaccurate"):
         return None
-    return {k: np.asarray(Gvar[k].value) for k in Gvar}
+    return {k: Pw * np.asarray(Gtilde[k].value) for k in Gtilde}
 
 
 def comm_beamforming(
@@ -154,6 +160,19 @@ def comm_beamforming(
     # SINR (hence the optimal G) is invariant under H, sigma2 -> H/sigma2, 1.
     HH = channel_covariances(snap) / p.sigma2
 
+    # Per-instance rescaling so the solver sees O(1) numbers at any power budget.
+    # With Pmax up to 100 kW (80 dBm) the noise-normalized signal Tr(H G) ~ |h|^2
+    # P / sigma^2 reaches ~1e6, and SCS (eps=1e-3) then cannot resolve the convex
+    # sqrt term against the linear penalty -> garbage solutions / rate 0. Dividing
+    # H by (Pmax * mean link trace) makes a full-power signal ~1; the noise floor
+    # becomes 1/scale (the noise-to-signal ratio). SINR -- hence the optimal G and
+    # the rate -- is invariant under this scaling (signal, interference, and noise
+    # all divided by the same factor).
+    mean_trace = float(np.real(np.trace(HH, axis1=-1, axis2=-2)).mean())
+    scale = max(1.0, p.Pmax_W * mean_trace)
+    HH = HH / scale
+    noise_floor = 1.0 / scale
+
     # per-slot constants from the fixed sensing beams
     sensing_pwr = np.zeros((p.U, p.N))
     for u in range(p.U):
@@ -172,7 +191,7 @@ def comm_beamforming(
         for n in range(p.N):
             Gslot = {(u, lv): G[(u, lv)][n] for u in range(p.U) for lv in range(net.Vu_list[u])}
             interf_I = _sensing_interference(net, HH, n, i_beams)
-            S, Theta = _signal_and_interf(net, HH, n, Gslot, interf_I)
+            S, Theta = _signal_and_interf(net, HH, n, Gslot, interf_I, noise_floor)
             sinr = np.maximum(S, 0.0) / np.maximum(Theta, 1e-12)
             chi[:, n] = sinr
             P_v = np.maximum(S, 0.0) + Theta
@@ -185,7 +204,8 @@ def comm_beamforming(
         ok = True
         for n in range(p.N):
             interf_I = _sensing_interference(net, HH, n, i_beams)
-            res = _solve_slot(net, HH, n, chi[:, n], psi[:, n], interf_I, sensing_pwr[:, n], lam, solver, solver_kwargs)
+            res = _solve_slot(net, HH, n, chi[:, n], psi[:, n], interf_I, sensing_pwr[:, n], lam,
+                              solver, solver_kwargs, noise_floor)
             if res is None:
                 ok = False
                 break

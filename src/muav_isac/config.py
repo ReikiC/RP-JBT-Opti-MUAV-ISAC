@@ -40,7 +40,8 @@ class Params:
     fc: float = 2.0e9                # carrier frequency [Hz]                (inferred)
     d_ant_over_lambda: float = 0.5   # antenna spacing / wavelength          (inferred, λ/2)
     kappa: float = 0.1               # sensing NLoS factor                    (inferred)
-    sigma2_dBm: float = -110.0       # AWGN power [dBm]                       (inferred)
+    sigma2_dBm: float = -94.0        # AWGN power [dBm]                       (inferred)
+    # = -174 dBm/Hz (thermal) + 10*log10(B=10 MHz) + 10 dB NF  -> -94 dBm.
 
     # ------------------------------------------------------------------
     # Sensing (Table I)
@@ -50,7 +51,10 @@ class Params:
     # ------------------------------------------------------------------
     # Power / energy (inferred)
     # ------------------------------------------------------------------
-    Pmax_W: float = 1.0              # per-slot per-UAV power budget [W]
+    Pmax_W: float = 1.0e4            # per-slot per-UAV power budget [W] = 70 dBm
+    # Paper Fig.1(c) sweeps Pmax at {60, 70, 80} dBm; 70 dBm (the middle value) is
+    # the default regime. Pmax is omitted from the paper's Table I, so this is the
+    # inferred default. (Fig.1c overrides per curve.)
     Eth_factor: float = 1.2          # E_th = factor * (max-TX + full-speed-fly) energy
 
     # ------------------------------------------------------------------

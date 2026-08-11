@@ -1,8 +1,10 @@
 """Fig.1(c): BCD convergence under three per-UAV power budgets.
 
-Runs the full BCD (FP beamforming + DDPG trajectory) for Pmax in {0.1, 0.5, 1.0} W
-and plots the sum rate vs. BCD iteration. Expected: ~6 iterations to a stationary
-point, and higher Pmax -> higher rate (paper Fig.1c).
+Runs the full BCD (FP beamforming + DDPG trajectory) for Pmax in {60, 70, 80} dBm
+(the three curves of paper Fig.1c; Pmax is omitted from the paper's Table I, and
+these are the values its convergence figure uses) and plots the sum rate vs. BCD
+iteration. Expected: ~6 iterations to a stationary point, higher Pmax -> higher
+rate, sum rate in the 70-90 bps/Hz range (paper Fig.1c).
 
 Usage:
     uv run python scripts/fig1c_convergence.py [--N 20] [--max-iter 6] [--ddpg-episodes 150]
@@ -32,6 +34,14 @@ from muav_isac.config import default_params
 
 RESULTS = os.path.join(os.path.dirname(__file__), "..", "results")
 
+# Paper Fig.1(c) sweeps the per-UAV power budget at these dBm values (Table I
+# omits Pmax). Converted to Watts for the simulator.
+PMAX_DBM = (60.0, 70.0, 80.0)
+
+
+def dbm_to_w(dbm: float) -> float:
+    return 10.0 ** ((dbm - 30.0) / 10.0)
+
 
 def main() -> None:
     ap = argparse.ArgumentParser()
@@ -43,21 +53,23 @@ def main() -> None:
     args = ap.parse_args()
 
     os.makedirs(RESULTS, exist_ok=True)
-    histories = {}
-    for pmax in (0.1, 0.5, 1.0):
-        p = dataclasses.replace(default_params(), Pmax_W=pmax, N=args.N, T=args.N)
+    histories: dict[float, list[float]] = {}
+    for pmax_dbm in PMAX_DBM:
+        pmax_w = dbm_to_w(pmax_dbm)
+        p = dataclasses.replace(default_params(), Pmax_W=pmax_w, N=args.N, T=args.N)
         net = sc.sample_network(p, np.random.default_rng(args.seed))   # same layout per seed
-        print(f"=== Pmax = {pmax} W ===")
+        print(f"=== Pmax = {pmax_dbm:g} dBm ({pmax_w:.3g} W) ===")
         res = bcd.bcd_solve(
             net, max_iter=args.max_iter, bf_iters=args.bf_iters,
             ddpg_episodes=args.ddpg_episodes, seed=args.seed, verbose=True,
         )
-        histories[pmax] = res.rate_history
+        histories[pmax_dbm] = res.rate_history
         print(f"  rate history: {[round(r, 3) for r in res.rate_history]}")
 
     fig, ax = plt.subplots(figsize=(5.2, 3.6))
-    for pmax, hist in histories.items():
-        ax.plot(range(1, len(hist) + 1), hist, marker="o", label=fr"$P_u^{{\max}}={pmax}$ W")
+    for pmax_dbm, hist in histories.items():
+        ax.plot(range(1, len(hist) + 1), hist, marker="o",
+                label=fr"Proposed $P_u^{{\max}}={pmax_dbm:g}$ dBm")
     ax.set_xlabel("Iteration number")
     ax.set_ylabel("Sum rate (bps/Hz)")
     ax.set_title("Fig. 1(c): convergence of the proposed algorithm")
@@ -68,7 +80,8 @@ def main() -> None:
     fig.savefig(out_png, dpi=130)
     np.savez(
         os.path.join(RESULTS, "fig1c_convergence.npz"),
-        **{f"pmax_{pmax}": np.asarray(h) for pmax, h in histories.items()},
+        pmax_dbm=np.asarray(PMAX_DBM),
+        **{f"pmax_{int(dbm)}": np.asarray(histories[dbm]) for dbm in PMAX_DBM},
     )
     print(f"saved {out_png}")
 

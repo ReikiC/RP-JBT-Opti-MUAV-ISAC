@@ -15,7 +15,9 @@ from muav_isac.baselines import bfwot, twobf
 from muav_isac.bcd import bcd_solve
 from muav_isac.config import default_params
 
-PV = dataclasses.replace(default_params(), N=6, T=6, Gamma=1e-4)
+# Real config defaults (Pmax=70 dBm, sigma2=-94 dBm, Gamma=1e-5); only N shrunk
+# for speed.
+PV = dataclasses.replace(default_params(), N=6, T=6)
 
 
 @pytest.fixture(scope="module")

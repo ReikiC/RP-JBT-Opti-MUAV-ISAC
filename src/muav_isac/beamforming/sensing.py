@@ -57,8 +57,12 @@ def _comm_signal_and_interf(net: Network, HH: np.ndarray, n: int, Gslot: dict) -
     return sig, inter
 
 
-def _sensing_interf_expr(net: Network, HH: np.ndarray, n: int, Ivar: dict) -> dict:
-    """Per-user affine sensing-interference expression at slot n (cvxpy)."""
+def _sensing_interf_expr(net: Network, HH: np.ndarray, n: int, Ivar: dict, scale: float = 1.0) -> dict:
+    """Per-user affine sensing-interference expression at slot n (cvxpy).
+
+    ``scale`` multiplies each trace (used to fold Pmax in when ``Ivar`` is a
+    unit-budget variable, matching comm.py's variable rescaling).
+    """
     p = net.p
     out = {}
     for v in range(net.V):
@@ -66,7 +70,7 @@ def _sensing_interf_expr(net: Network, HH: np.ndarray, n: int, Ivar: dict) -> di
         for uu in range(p.U):
             for lt, _k in enumerate(net.target_of_uav[uu]):
                 if (uu, lt) in Ivar:
-                    e = e + cp.real(cp.trace(HH[uu, v, n] @ Ivar[(uu, lt)]))
+                    e = e + scale * cp.real(cp.trace(HH[uu, v, n] @ Ivar[(uu, lt)]))
         out[v] = e
     return out
 
@@ -110,26 +114,30 @@ def _solve_slot(
     comm_pwr_u: np.ndarray,
     solver: str,
     solver_kwargs: dict | None,
+    noise_floor: float = 1.0,
 ) -> dict | None:
     """Convex (I, iota) update at slot n (P7). Returns {(u,lt): I, '_iota': iota} or None."""
     p = net.p
     M = p.M
-    Ivar = {(u, lt): cp.Variable((M, M), hermitian=True)
-            for u in range(p.U) for lt in range(net.Ku_list[u])}
+    Pw = p.Pmax_W
+    # Unit-budget variable Ỉ (= I / Pw); see comm._solve_slot for the rationale
+    # (keeps the solver variable O(1) at high Pmax so SCS stays accurate).
+    Itilde = {(u, lt): cp.Variable((M, M), hermitian=True)
+              for u in range(p.U) for lt in range(net.Ku_list[u])}
     iota = cp.Variable(net.V, nonneg=True)
 
-    sens_interf = _sensing_interf_expr(net, HH, n, Ivar)          # per-user affine
+    sens_interf = _sensing_interf_expr(net, HH, n, Itilde, scale=Pw)  # = Tr(H I), I in Watts
     obj = p.tau * cp.sum(cp.log(1 + iota)) / np.log(2.0)
 
-    cons = [I >> 0 for I in Ivar.values()]
+    cons = [It >> 0 for It in Itilde.values()]
     for u in range(p.U):
-        trI = sum(cp.real(cp.trace(Ivar[(u, lt)])) for lt in range(net.Ku_list[u]))
-        cons.append(trI <= p.Pmax_W - comm_pwr_u[u])
+        trIt = sum(cp.real(cp.trace(Itilde[(u, lt)])) for lt in range(net.Ku_list[u]))
+        cons.append(Pw * trIt <= p.Pmax_W - comm_pwr_u[u])
     for u in range(p.U):
         for lt, gk in enumerate(net.target_of_uav[u]):
-            cons.append(cp.real(cp.trace(AtA[u, gk, n] @ Ivar[(u, lt)])) >= crb_thr[u, gk, n])
+            cons.append(Pw * cp.real(cp.trace(AtA[u, gk, n] @ Itilde[(u, lt)])) >= crb_thr[u, gk, n])
     for v in range(net.V):
-        Theta = inter_G[v] + sens_interf[v] + 1.0                 # noise-normalized
+        Theta = inter_G[v] + sens_interf[v] + noise_floor         # noise-normalized
         rhs = cp.square(Theta) / (2.0 * Omega[v]) + cp.square(iota[v]) * Omega[v] / 2.0
         cons.append(sig_G[v] >= rhs)
 
@@ -137,7 +145,7 @@ def _solve_slot(
     prob.solve(solver=solver, **(solver_kwargs if solver_kwargs is not None else DEFAULT_SOLVER_KWARGS))
     if prob.status not in ("optimal", "optimal_inaccurate"):
         return None
-    return {k: np.asarray(Ivar[k].value) for k in Ivar} | {"_iota": np.asarray(iota.value)}
+    return {k: Pw * np.asarray(Itilde[k].value) for k in Itilde} | {"_iota": np.asarray(iota.value)}
 
 
 def sensing_beamforming(
@@ -158,6 +166,13 @@ def sensing_beamforming(
     """
     p = net.p
     HH = channel_covariances(snap) / p.sigma2
+    # Same per-instance rescaling as comm.py (see there): keep the solver's data
+    # O(1) at high Pmax. SINR is invariant, so the optimal I and the rate are too.
+    mean_trace = float(np.real(np.trace(HH, axis1=-1, axis2=-2)).mean())
+    scale = max(1.0, p.Pmax_W * mean_trace)
+    HH = HH / scale
+    noise_floor = 1.0 / scale
+
     AtA = sensing_fisher_matrices(snap)
     crb_thr = crb_thresholds(snap, p)
     G = _comm_covariances(net, g_beams)
@@ -180,7 +195,7 @@ def sensing_beamforming(
             Islot = {(u, lt): I[(u, lt)][n] for u in range(p.U) for lt in range(net.Ku_list[u])}
             sig_G, inter_G = _comm_signal_and_interf(net, HH, n, Gslot)
             sens_I = _sensing_interf_val(net, HH, n, Islot)
-            Theta = inter_G + sens_I + 1.0
+            Theta = inter_G + sens_I + noise_floor
             sinr = np.maximum(sig_G, 0.0) / np.maximum(Theta, 1e-12)
             # guard Omega > 0 (a slightly negative Theta from sloppy SDR beams would
             # otherwise flip the square(Theta)/(2*Omega) curvature -> DCPError)
@@ -195,7 +210,7 @@ def sensing_beamforming(
             Gslot = {(u, lv): G[(u, lv)][n] for u in range(p.U) for lv in range(net.Vu_list[u])}
             sig_G, inter_G = _comm_signal_and_interf(net, HH, n, Gslot)
             res = _solve_slot(net, HH, AtA, crb_thr, n, Omega[:, n], sig_G, inter_G,
-                              comm_pwr[:, n], solver, solver_kwargs)
+                              comm_pwr[:, n], solver, solver_kwargs, noise_floor)
             if res is None:
                 ok = False
                 break
@@ -217,10 +232,17 @@ def sensing_beamforming(
             for n in range(p.N):
                 g = rank1.recover_beam(I[(u, lt)][n], rng)
                 # rank-one recovery can under-satisfy the CRB (enforced on I in
-                # the SDR, not on g); scale g up just enough to restore it.
+                # the SDR, not on g). Scaling up only works when the recovered
+                # beam has nonzero Fisher; if it is Fisher-orthogonal to the
+                # sensing channel (top eigenvector of I not aligned with A^H A),
+                # scaling is futile -> realign to A^H A's top eigenvector (the
+                # min-power direction that hits the CRB) and scale to the threshold.
                 fisher = float(np.real(np.vdot(g, AtA[u, gk, n] @ g)))
                 if fisher < crb_thr[u, gk, n]:
-                    g = g * np.sqrt(crb_thr[u, gk, n] / max(fisher, 1e-30))
+                    A = (AtA[u, gk, n] + AtA[u, gk, n].conj().T) / 2
+                    w_eig, V_eig = np.linalg.eigh(A)
+                    lam = max(float(w_eig[-1]), 1e-30)
+                    g = V_eig[:, -1] * np.sqrt(crb_thr[u, gk, n] / lam)
                 arr[n] = g
             i_beams[(u, lt)] = arr
 
