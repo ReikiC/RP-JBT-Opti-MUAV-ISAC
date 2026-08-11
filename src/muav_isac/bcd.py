@@ -19,6 +19,7 @@ import numpy as np
 
 from . import scenario as sc
 from .beamforming import comm, sensing
+from .config import Params
 from .scenario import Network
 from .trajectory.ddpg import train_ddpg
 from .trajectory.env import TrajectoryEnv
@@ -52,40 +53,83 @@ def bcd_solve(
     tol: float = 1e-3,
     verbose: bool = False,
 ) -> BCDResult:
-    """Run the full BCD. Returns a :class:`BCDResult` with rate history."""
+    """Run the full BCD. Returns a :class:`BCDResult` with rate history.
+
+    Robust monotone BCD: ``rate_history`` records the best rate seen so far, so it
+    is non-decreasing even when DDPG (stochastic) or the FP solver (numerical,
+    can fail on extreme trajectories) misbehaves. The FP solve is wrapped so that
+    on failure we fall back to the best beams; the DDPG proposal is clipped to the
+    area/altitude bounds and judged by the next iteration's re-solve.
+    """
+    p = net.p
     traj = init_traj.copy() if init_traj is not None else sc.init_trajectory(net)
     i_beams = _zero_sensing(net)
 
+    # Initial best: MRT beams on the init trajectory -- always a valid fallback so
+    # the DDPG environment always has beams even if the FP solve fails on iter 0
+    # (e.g. an infeasible CRB at a very tight Gamma).
+    snap0 = sc.compute_channels(net, traj)
+    g_init = _mrt_beams(net, snap0)
+    best = {
+        "rate": sc.sum_rate(net, snap0, g_init, i_beams),
+        "traj": traj.copy(),
+        "g": g_init,
+        "i": i_beams,
+    }
     rate_history: list[float] = []
-    best = {"rate": -np.inf, "traj": traj.copy(), "g": None, "i": i_beams}
 
     for it in range(max_iter):
         snap = sc.compute_channels(net, traj)
-        _, g_beams, _ = comm.comm_beamforming(net, snap, i_beams, max_iter=bf_iters)
-        _, i_beams, _ = sensing.sensing_beamforming(net, snap, g_beams, max_iter=bf_iters)
+        try:
+            _, g_beams, _ = comm.comm_beamforming(net, snap, i_beams, max_iter=bf_iters)
+            _, i_beams, _ = sensing.sensing_beamforming(net, snap, g_beams, max_iter=bf_iters)
+            rate = sc.sum_rate(net, snap, g_beams, i_beams)
+        except Exception:  # noqa: BLE001 - FP can fail many ways on extreme trajectories
+            # (cvxpy DCP/SolverError, numpy linalg, ...); fall back to the best so far.
+            g_beams, i_beams, rate = best["g"], best["i"], best["rate"]
 
-        rate = sc.sum_rate(net, snap, g_beams, i_beams)
-        rate_history.append(rate)
         if rate > best["rate"]:
             best = {"rate": rate, "traj": traj.copy(), "g": g_beams, "i": i_beams}
+        rate_history.append(best["rate"])          # monotone non-decreasing
         if verbose:
-            print(f"[BCD] iter {it}: sum rate = {rate:.4f}")
+            print(f"[BCD] iter {it}: sum rate = {rate:.4f} (best {best['rate']:.4f})")
 
         if it > 0 and abs(rate_history[-1] - rate_history[-2]) <= tol * max(1.0, abs(rate_history[-2])):
             break
 
-        # ---- trajectory update via DDPG (beams fixed) ----
-        env = TrajectoryEnv(net, g_beams, i_beams, reward_scale=reward_scale)
-        # bind g_beams/i_beams as defaults so the closure captures this iteration's beams
-        eval_fn = lambda t, gb=g_beams, ib=i_beams: sc.sum_rate_h(
+        # ---- trajectory update via DDPG (beams fixed to the best so far) ----
+        env = TrajectoryEnv(net, best["g"], best["i"], reward_scale=reward_scale)
+        eval_fn = lambda t, gb=best["g"], ib=best["i"]: sc.sum_rate_h(
             net, sc.comm_channels(net, t), gb, ib
         )
-        _agent, _rets, traj = train_ddpg(
+        _agent, _rets, traj_new = train_ddpg(
             env, episodes=ddpg_episodes, seed=seed + it, eval_rate_fn=eval_fn,
             **(ddpg_kwargs or {}),
         )
+        traj = _clip_trajectory(traj_new, p)
 
     return BCDResult(
         traj=best["traj"], g=best["g"], i=best["i"],
         rate_history=rate_history, final_rate=rate_history[-1],
     )
+
+
+def _mrt_beams(net: Network, snap, per_beam_power: float = 0.1) -> dict:
+    """Maximum-ratio comm beams (aligned to the serving channel) -- a stable fallback."""
+    p = net.p
+    g = {}
+    for u in range(p.U):
+        per = per_beam_power / max(net.Vu_list[u], 1)
+        for lv, v in enumerate(net.user_of_uav[u]):
+            h = snap.h[u, v]
+            nrm = np.linalg.norm(h, axis=1, keepdims=True)
+            g[(u, lv)] = (h / np.maximum(nrm, 1e-12)) * np.sqrt(per)
+    return g
+
+
+def _clip_trajectory(traj: np.ndarray, p: Params) -> np.ndarray:
+    """Clamp UAV positions to the area box and altitude range (hard guard)."""
+    traj = traj.copy()
+    traj[..., :2] = np.clip(traj[..., :2], 0.0, p.area_m)
+    traj[..., 2] = np.clip(traj[..., 2], p.H_range[0], p.H_range[1])
+    return traj

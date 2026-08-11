@@ -182,7 +182,9 @@ def sensing_beamforming(
             sens_I = _sensing_interf_val(net, HH, n, Islot)
             Theta = inter_G + sens_I + 1.0
             sinr = np.maximum(sig_G, 0.0) / np.maximum(Theta, 1e-12)
-            Omega[:, n] = Theta / np.maximum(sinr, 1e-6)
+            # guard Omega > 0 (a slightly negative Theta from sloppy SDR beams would
+            # otherwise flip the square(Theta)/(2*Omega) curvature -> DCPError)
+            Omega[:, n] = np.maximum(Theta, 1e-9) / np.maximum(sinr, 1e-6)
             obj_val += p.tau * np.sum(np.log2(1.0 + sinr))
 
         # convex (I, iota) update per slot
