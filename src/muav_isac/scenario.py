@@ -259,6 +259,46 @@ def comm_channels_at(net: Network, uav_xy: np.ndarray, uav_H: np.ndarray) -> np.
     return h
 
 
+def comm_channels(net: Network, traj: np.ndarray) -> np.ndarray:
+    """Communication channels h[u, v, n] over a whole trajectory (U, V, N, M).
+
+    Lighter than :func:`compute_channels` (skips the sensing C/A/beta used only
+    by the CRB), so DDPG's per-episode rate evaluation stays cheap.
+    """
+    p = net.p
+    U, V, N, M = p.U, net.V, p.N, p.M
+    h = np.empty((U, V, N, M), dtype=complex)
+    for u in range(U):
+        for n in range(N):
+            uav_xy = traj[u, n, :2]
+            H = float(traj[u, n, 2])
+            for v in range(V):
+                h[u, v, n] = ch.comm_channel(p, uav_xy, net.user_xy[v], H, net.g_nlos[u, v])
+    return h
+
+
+def sum_rate_h(net: Network, h: np.ndarray, g_beams: dict, i_beams: dict) -> float:
+    """Sum rate (with tau) from a precomputed ``h`` (U, V, N, M)."""
+    p = net.p
+    V, N = net.V, p.N
+    total = 0.0
+    for v in range(V):
+        su, lv = net.user_local(v)
+        for n in range(N):
+            h_cross = h[:, v, n]
+            signal = rate_mod.received_power_vec(h_cross[su], g_beams[(su, lv)][n])
+            interf = 0.0
+            for uu in range(p.U):
+                for lu, _gv in enumerate(net.user_of_uav[uu]):
+                    if uu == su and lu == lv:
+                        continue
+                    interf += rate_mod.received_power_vec(h_cross[uu], g_beams[(uu, lu)][n])
+                for lt, _k in enumerate(net.target_of_uav[uu]):
+                    interf += rate_mod.received_power_vec(h_cross[uu], i_beams[(uu, lt)][n])
+            total += rate_mod.rate(signal, interf, p.sigma2)
+    return p.tau * total
+
+
 def slot_sum_rate(
     net: Network, h_uvm: np.ndarray, g_beams: dict, i_beams: dict
 ) -> float:

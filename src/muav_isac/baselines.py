@@ -1,0 +1,104 @@
+"""Separated-design baselines for Fig.1b: TWOBF and BFWOT.
+
+* **TWOBF** (Trajectory-Without-(optimized)-Beamforming): trajectory is optimized
+  by DDPG, but the beams use a cheap heuristic (maximum-ratio comm + equal-power
+  sensing) instead of the FP solve. Captures the loss from skipping beamforming
+  optimization.
+* **BFWOT** (Beamforming-Without-Trajectory): beams are FP-optimized, but the
+  trajectory is frozen at the straight-line initialization. Captures the loss
+  from skipping trajectory optimization.
+
+Both return a :class:`bcd.BCDResult` so they share an interface with the proposed
+joint method.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from . import scenario as sc
+from .bcd import BCDResult, _zero_sensing
+from .beamforming import comm, sensing
+from .scenario import Network
+from .trajectory.ddpg import train_ddpg
+from .trajectory.env import TrajectoryEnv
+
+
+def _mrt_beams(net: Network, snap, per_beam_power: float) -> dict:
+    """Comm beam aligned to the serving channel (no FP), equal power per user."""
+    p = net.p
+    g = {}
+    for u in range(p.U):
+        per = per_beam_power / max(net.Vu_list[u], 1)
+        for lv, v in enumerate(net.user_of_uav[u]):
+            h = snap.h[u, v]                                   # (N, M)
+            nrm = np.linalg.norm(h, axis=1, keepdims=True)
+            g[(u, lv)] = (h / np.maximum(nrm, 1e-12)) * np.sqrt(per)
+    return g
+
+
+def _equal_sensing(net: Network, snap, per_beam_power: float) -> dict:
+    """Equal-amplitude sensing beam (isotropic, no CRB-aware shaping)."""
+    p = net.p
+    amp = np.sqrt(per_beam_power / p.M)
+    return {(u, lt): np.ones((p.N, p.M), dtype=complex) * amp
+            for u in range(p.U) for lt in range(net.Ku_list[u])}
+
+
+def twobf(
+    net: Network,
+    init_traj: np.ndarray | None = None,
+    *,
+    max_iter: int = 4,
+    ddpg_episodes: int = 300,
+    comm_power: float = 0.1,
+    sensing_power: float = 0.05,
+    reward_scale: float = 10.0,
+    seed: int = 0,
+    verbose: bool = False,
+) -> BCDResult:
+    """Trajectory-optimized, heuristic (non-FP) beamforming."""
+    traj = init_traj.copy() if init_traj is not None else sc.init_trajectory(net)
+    rate_history: list[float] = []
+    best = {"rate": -np.inf, "traj": traj.copy(), "g": None, "i": None}
+
+    for it in range(max_iter):
+        snap = sc.compute_channels(net, traj)
+        g = _mrt_beams(net, snap, comm_power)
+        i = _equal_sensing(net, snap, sensing_power)
+        rate = sc.sum_rate(net, snap, g, i)
+        rate_history.append(rate)
+        if rate > best["rate"]:
+            best = {"rate": rate, "traj": traj.copy(), "g": g, "i": i}
+        if verbose:
+            print(f"[TWOBF] iter {it}: sum rate = {rate:.4f}")
+
+        env = TrajectoryEnv(net, g, i, reward_scale=reward_scale)
+        eval_fn = lambda t, gb=g, ib=i: sc.sum_rate_h(net, sc.comm_channels(net, t), gb, ib)
+        _a, _r, traj = train_ddpg(
+            env, episodes=ddpg_episodes, seed=seed + it, eval_rate_fn=eval_fn
+        )
+
+    return BCDResult(
+        traj=best["traj"], g=best["g"], i=best["i"],
+        rate_history=rate_history, final_rate=rate_history[-1],
+    )
+
+
+def bfwot(
+    net: Network,
+    init_traj: np.ndarray | None = None,
+    *,
+    bf_iters: int = 6,
+    verbose: bool = False,
+) -> BCDResult:
+    """FP-optimized beamforming on a *fixed* straight-line trajectory (no DDPG)."""
+    traj = init_traj.copy() if init_traj is not None else sc.init_trajectory(net)
+    snap = sc.compute_channels(net, traj)
+    i0 = _zero_sensing(net)
+    _, g, _ = comm.comm_beamforming(net, snap, i0, max_iter=bf_iters)
+    _, i, _ = sensing.sensing_beamforming(net, snap, g, max_iter=bf_iters)
+    rate = sc.sum_rate(net, snap, g, i)
+    if verbose:
+        print(f"[BFWOT] fixed-line sum rate = {rate:.4f}")
+    return BCDResult(traj=traj, g=g, i=i, rate_history=[rate], final_rate=rate)
