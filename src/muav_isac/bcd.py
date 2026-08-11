@@ -19,6 +19,7 @@ import numpy as np
 
 from . import scenario as sc
 from .beamforming import comm, sensing
+from .beamforming.cvxbuild import crb_thresholds, sensing_fisher_matrices
 from .config import Params
 from .scenario import Network
 from .trajectory.ddpg import train_ddpg
@@ -63,19 +64,22 @@ def bcd_solve(
     """
     p = net.p
     traj = init_traj.copy() if init_traj is not None else sc.init_trajectory(net)
-    i_beams = _zero_sensing(net)
 
-    # Initial best: MRT beams on the init trajectory -- always a valid fallback so
-    # the DDPG environment always has beams even if the FP solve fails on iter 0
-    # (e.g. an infeasible CRB at a very tight Gamma).
+    # Initial best (always feasible): MRT comm beams + CRB-feasible sensing beams
+    # on the init trajectory. Using *zero* sensing here would be infeasible (it
+    # violates the CRB) yet would score a higher comm rate than any feasible point
+    # at tight Gamma, corrupting the monotone track -- so the baseline must itself
+    # satisfy the CRB. The FP/DDPG loop then improves from here.
     snap0 = sc.compute_channels(net, traj)
     g_init = _mrt_beams(net, snap0)
+    i_init = _crb_feasible_beams(net, snap0)
     best = {
-        "rate": sc.sum_rate(net, snap0, g_init, i_beams),
+        "rate": sc.sum_rate(net, snap0, g_init, i_init),
         "traj": traj.copy(),
         "g": g_init,
-        "i": i_beams,
+        "i": i_init,
     }
+    i_beams = {k: v.copy() for k, v in i_init.items()}
     rate_history: list[float] = []
 
     for it in range(max_iter):
@@ -125,6 +129,27 @@ def _mrt_beams(net: Network, snap, per_beam_power: float = 0.1) -> dict:
             nrm = np.linalg.norm(h, axis=1, keepdims=True)
             g[(u, lv)] = (h / np.maximum(nrm, 1e-12)) * np.sqrt(per)
     return g
+
+
+def _crb_feasible_beams(net: Network, snap) -> dict:
+    """CRB-feasible sensing beams: along A^H A's top eigenvector, scaled to just
+    meet the CRB threshold (Eq.5/9b), power-clamped to Pmax. A feasible baseline."""
+    p = net.p
+    AtA = sensing_fisher_matrices(snap)                      # (U, K, N, M, M)
+    thr = crb_thresholds(snap, p)                            # (U, K, N)
+    beams = {}
+    for u in range(p.U):
+        for lt, gk in enumerate(net.target_of_uav[u]):
+            arr = np.empty((p.N, p.M), dtype=complex)
+            for n in range(p.N):
+                a_mat = (AtA[u, gk, n] + AtA[u, gk, n].conj().T) / 2
+                w, V = np.linalg.eigh(a_mat)
+                vmax = V[:, -1]
+                lam = max(w[-1], 1e-12)
+                scale = np.sqrt(min(thr[u, gk, n] / lam, p.Pmax_W))   # meet CRB, clamp power
+                arr[n] = scale * vmax
+            beams[(u, lt)] = arr
+    return beams
 
 
 def _clip_trajectory(traj: np.ndarray, p: Params) -> np.ndarray:
