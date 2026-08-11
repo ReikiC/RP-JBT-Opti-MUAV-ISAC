@@ -101,9 +101,15 @@ class TrajectoryEnv(gym.Env):
 
         # --- reward: average user rate at the new positions (fixed BF, slot n) ---
         n = self.slot
-        g_slot = {(u, lv): self.g_beams_last[(u, lv)][n] for u in range(self.p.U) for lv in range(self.net.Vu_list[u])}
         i_slot = {(u, lt): self.i_beams_last[(u, lt)][n] for u in range(self.p.U) for lt in range(self.net.Ku_list[u])}
         h_uvm = sc.comm_channels_at(self.net, xy_new, H_new)
+        # Re-point the stale (previous-trajectory-aligned) comm beams to the channels
+        # at the *candidate* positions, keeping per-beam FP power. Otherwise the
+        # surrogate rewards "stay where the old beams still point" -- a straight-line
+        # attractor -- instead of position quality. Sensing beams stay stale (their
+        # mis-aim is a second-order interference effect).
+        g_slot_stale = {(u, lv): self.g_beams_last[(u, lv)][n] for u in range(self.p.U) for lv in range(self.net.Vu_list[u])}
+        g_slot = sc.realign_comm_beams(self.net, h_uvm, g_slot_stale)
         sr = sc.slot_sum_rate(self.net, h_uvm, g_slot, i_slot)
         avg_rate = sr / (self.p.tau * max(self.net.V, 1))    # bps/Hz per user
         reward = self.reward_scale * avg_rate

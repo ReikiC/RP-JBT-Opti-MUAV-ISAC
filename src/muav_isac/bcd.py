@@ -103,9 +103,16 @@ def bcd_solve(
 
         # ---- trajectory update via DDPG (beams fixed to the best so far) ----
         env = TrajectoryEnv(net, best["g"], best["i"], reward_scale=reward_scale)
-        eval_fn = lambda t, gb=best["g"], ib=best["i"]: sc.sum_rate_h(
-            net, sc.comm_channels(net, t), gb, ib
-        )
+
+        # Select the best trajectory by rate with comm beams RE-POINTED to each
+        # candidate trajectory's own channels (keeping FP per-beam power). Using the
+        # stale beams here would make the straight-line init -- the beams' home -- the
+        # surrogate optimum, so DDPG could never beat it and proposed would tie BFWOT.
+        def _eval_rate(t, gb=best["g"], ib=best["i"]):
+            h = sc.comm_channels(net, t)
+            return sc.sum_rate_h(net, h, sc.realign_comm_beams(net, h, gb), ib)
+
+        eval_fn = _eval_rate
         _agent, _rets, traj_new = train_ddpg(
             env, episodes=ddpg_episodes, seed=seed + it, eval_rate_fn=eval_fn,
             **(ddpg_kwargs or {}),

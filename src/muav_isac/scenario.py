@@ -324,6 +324,33 @@ def slot_sum_rate(
     return p.tau * total
 
 
+def realign_comm_beams(net: Network, h: np.ndarray, g_stale: dict) -> dict:
+    """Re-point each comm beam to its serving channel, keeping the FP power.
+
+    The trajectory subproblem (DDPG reward and best-trajectory selection) must be
+    scored on *position* quality, not on how well the stale FP beams -- solved for
+    the previous trajectory -- still couple to the channel. For each beam (u, lv)
+    serving global user v we replace its direction with the maximum-ratio direction
+    ``h[u, v] / ||h[u, v]||`` and rescale to ``||g_stale[(u, lv)]||``, so per-beam
+    transmit power is unchanged but the beam always faces where the channel now is.
+    Without this, the surrogate rate rewards "stay where the old beams still point"
+    -- a straight-line attractor -- and DDPG has no gradient toward better positions.
+
+    ``h`` is either (U, V, M) (one position set, as from :func:`comm_channels_at`)
+    or (U, V, N, M) (a full trajectory, as from :func:`comm_channels`); the returned
+    dict matches ``g_stale``'s per-value shape. Sensing beams are left stale -- their
+    mis-aim enters only as a second-order interference term.
+    """
+    g = {}
+    for u in range(net.p.U):
+        for lv, v in enumerate(net.user_of_uav[u]):
+            hdir = h[u, v]                                       # (M,) or (N, M)
+            nrm = np.linalg.norm(hdir, axis=-1, keepdims=True)
+            power = np.linalg.norm(g_stale[(u, lv)], axis=-1, keepdims=True)
+            g[(u, lv)] = (hdir / np.maximum(nrm, 1e-12)) * power
+    return g
+
+
 def crb_table(net: Network, snap: ChannelSnapshot, i_beams: dict) -> dict:
     """CRB(phi) per (u, local target lt, slot n) -> {(u, lt): (N,)} in [rad^2]."""
     p = net.p
