@@ -1,0 +1,279 @@
+"""Scenario layout, channel snapshot, and end-to-end rate / CRB / energy assembly.
+
+This module wires the physical primitives (``geometry``, ``channel``, ``sensing``,
+``energy``, ``rate``) into the multi-UAV topology used by the paper:
+
+* ``Network`` — static layout: UAV start/end, user and target positions, the
+  disjoint per-UAV user/target assignment, and the fixed small-scale fading
+  draws (one CN(0,I) realization per link, held over the whole flight).
+* ``init_trajectory`` — straight-line start -> end at the mid altitude.
+* ``ChannelSnapshot`` + ``compute_channels`` — precompute the full cross-channel
+  tensor h[u, v, n] and the sensing matrices C, A, beta for a trajectory.
+* ``sum_rate`` / ``crb_table`` / ``uav_energy`` — evaluate Eq.3 / Eq.5 / Eq.6-7.
+
+Beam bookkeeping uses local per-UAV indices because V_u and K_u differ across
+UAVs: ``g_beams[(u, lv)]`` and ``i_beams[(u, lt)]`` are (N, M) complex arrays.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from . import channel as ch
+from . import energy as en
+from . import geometry as geom
+from . import rate as rate_mod
+from . import sensing as sens
+from .config import Params
+
+
+# --------------------------------------------------------------------------
+# Network topology
+# --------------------------------------------------------------------------
+@dataclass
+class Network:
+    p: Params
+    user_xy: np.ndarray                    # (V, 2)
+    target_xy: np.ndarray                  # (K, 2)
+    uav_start: np.ndarray                  # (U, 2)
+    uav_end: np.ndarray                    # (U, 2)
+    user_of_uav: list[list[int]]           # u -> global user indices it serves
+    target_of_uav: list[list[int]]         # u -> global target indices it senses
+    serving_uav: np.ndarray                # (V,) global user -> serving u
+    g_nlos: np.ndarray                     # (U, V, M)  comm NLoS draws
+    nlos_mat: np.ndarray                   # (U, K, M, M) sensing NLoS draws
+
+    @property
+    def V(self) -> int:
+        return self.user_xy.shape[0]
+
+    @property
+    def K(self) -> int:
+        return self.target_xy.shape[0]
+
+    @property
+    def Vu_list(self) -> list[int]:
+        return [len(g) for g in self.user_of_uav]
+
+    @property
+    def Ku_list(self) -> list[int]:
+        return [len(g) for g in self.target_of_uav]
+
+    def user_local(self, global_v: int) -> tuple[int, int]:
+        """Global user index -> (serving uav u, local user index lv)."""
+        u = int(self.serving_uav[global_v])
+        lv = self.user_of_uav[u].index(global_v)
+        return u, lv
+
+    def target_local(self, global_k: int) -> tuple[int, int]:
+        """Global target index -> (owning uav u, local target index lt)."""
+        for u, lst in enumerate(self.target_of_uav):
+            if global_k in lst:
+                return u, lst.index(global_k)
+        raise IndexError(f"target {global_k} not found")
+
+
+def sample_network(p: Params, rng: np.random.Generator) -> Network:
+    """Randomly place UAVs/users/targets and the fixed fading draws."""
+    U, M = p.U, p.M
+
+    # per-UAV user/target counts, sampled in the given ranges
+    Vu_list = [int(rng.integers(p.Vu_range[0], p.Vu_range[1] + 1)) for _ in range(U)]
+    Ku_list = [int(rng.integers(p.Ku_range[0], p.Ku_range[1] + 1)) for _ in range(U)]
+    V = sum(Vu_list)
+    K = sum(Ku_list)
+
+    # users and targets uniformly in the square area
+    user_xy = rng.uniform(0.05 * p.area_m, 0.95 * p.area_m, size=(V, 2))
+    target_xy = rng.uniform(0.05 * p.area_m, 0.95 * p.area_m, size=(K, 2))
+
+    # disjoint per-UAV assignment (first Vu_0 users -> UAV 0, etc.)
+    user_of_uav: list[list[int]] = []
+    idx = 0
+    for vu in Vu_list:
+        user_of_uav.append(list(range(idx, idx + vu)))
+        idx += vu
+    target_of_uav: list[list[int]] = []
+    idx = 0
+    for ku in Ku_list:
+        target_of_uav.append(list(range(idx, idx + ku)))
+        idx += ku
+
+    serving_uav = np.empty(V, dtype=int)
+    for u, lst in enumerate(user_of_uav):
+        for v in lst:
+            serving_uav[v] = u
+
+    # UAV start (one corner) and end (opposite corner), spread by >= dmin
+    uav_start = _spread_cluster(rng, p, corner=(0.1 * p.area_m, 0.1 * p.area_m), n=U)
+    uav_end = _spread_cluster(rng, p, corner=(0.9 * p.area_m, 0.9 * p.area_m), n=U)
+
+    # fixed small-scale fading draws (one per link, reused across all slots)
+    g_nlos = (rng.standard_normal((U, V, M)) + 1j * rng.standard_normal((U, V, M))) / np.sqrt(2.0)
+    nlos_mat = np.empty((U, K, M, M), dtype=complex)
+    for u in range(U):
+        for k in range(K):
+            nlos_mat[u, k] = ch.cn0_matrix(rng, M)
+
+    return Network(
+        p=p,
+        user_xy=user_xy,
+        target_xy=target_xy,
+        uav_start=uav_start,
+        uav_end=uav_end,
+        user_of_uav=user_of_uav,
+        target_of_uav=target_of_uav,
+        serving_uav=serving_uav,
+        g_nlos=g_nlos,
+        nlos_mat=nlos_mat,
+    )
+
+
+def _spread_cluster(
+    rng: np.random.Generator, p: Params, corner: tuple[float, float], n: int
+) -> np.ndarray:
+    """Place ``n`` UAV start/end points near ``corner`` at least ``dmin`` apart."""
+    pts = np.empty((n, 2))
+    margin = p.dmin
+    for i in range(n):
+        for _try in range(200):
+            cand = np.array(corner) + rng.uniform(-margin, margin, size=2)
+            if all(np.hypot(*(cand - pts[j])) >= p.dmin for j in range(i)):
+                pts[i] = cand
+                break
+        else:
+            pts[i] = np.array(corner) + rng.uniform(-margin, margin, size=2)
+    return pts
+
+
+# --------------------------------------------------------------------------
+# Trajectory
+# --------------------------------------------------------------------------
+def init_trajectory(net: Network) -> np.ndarray:
+    """Straight-line start -> end at the mid altitude, shape (U, N, 3)."""
+    p = net.p
+    N, U = p.N, p.U
+    H_mid = 0.5 * (p.H_range[0] + p.H_range[1])
+    t = np.linspace(0.0, 1.0, N)
+    traj = np.empty((U, N, 3))
+    for u in range(U):
+        traj[u, :, 0] = net.uav_start[u, 0] + t * (net.uav_end[u, 0] - net.uav_start[u, 0])
+        traj[u, :, 1] = net.uav_start[u, 1] + t * (net.uav_end[u, 1] - net.uav_start[u, 1])
+        traj[u, :, 2] = H_mid
+    return traj
+
+
+# --------------------------------------------------------------------------
+# Channel snapshot for a trajectory
+# --------------------------------------------------------------------------
+@dataclass
+class ChannelSnapshot:
+    h: np.ndarray          # (U, V, N, M) comm channel from each UAV to each user
+    C: np.ndarray          # (U, K, N, M, M) sensing signal matrix
+    A: np.ndarray          # (U, K, N, M, M) dC/dphi derivative
+    beta: np.ndarray       # (U, K, N) round-trip sensing gain
+    traj: np.ndarray       # (U, N, 3)
+
+
+def compute_channels(net: Network, traj: np.ndarray) -> ChannelSnapshot:
+    """Precompute all channels / sensing matrices for ``traj`` (U, N, 3)."""
+    p = net.p
+    U, V, K, N, M = p.U, net.V, net.K, p.N, p.M
+
+    h = np.empty((U, V, N, M), dtype=complex)
+    C = np.empty((U, K, N, M, M), dtype=complex)
+    A = np.empty((U, K, N, M, M), dtype=complex)
+    beta = np.empty((U, K, N))
+
+    for u in range(U):
+        for n in range(N):
+            uav_xy = traj[u, n, :2]
+            H = float(traj[u, n, 2])
+            for v in range(V):
+                h[u, v, n] = ch.comm_channel(p, uav_xy, net.user_xy[v], H, net.g_nlos[u, v])
+            for k in range(K):
+                C[u, k, n] = ch.sensing_channel_matrix(
+                    p, uav_xy, net.target_xy[k], H, net.nlos_mat[u, k]
+                )
+                A[u, k, n] = sens.A_matrix(p, uav_xy, net.target_xy[k], H, net.nlos_mat[u, k])
+                d = float(geom.distance3d(uav_xy, net.target_xy[k], H))
+                beta[u, k, n] = sens.beta(p, d)
+
+    return ChannelSnapshot(h=h, C=C, A=A, beta=beta, traj=traj)
+
+
+# --------------------------------------------------------------------------
+# Evaluation: rate, CRB, energy
+# --------------------------------------------------------------------------
+def per_user_rates(
+    net: Network, snap: ChannelSnapshot, g_beams: dict, i_beams: dict
+) -> np.ndarray:
+    """Per-user per-slot rate R_v[n] (without tau), shape (V, N)."""
+    p = net.p
+    V, N = net.V, p.N
+    R = np.empty((V, N))
+    for v in range(V):
+        su, lv = net.user_local(v)
+        for n in range(N):
+            h_cross = snap.h[:, v, n]                     # (U, M)
+            g_own = g_beams[(su, lv)][n]
+            signal = rate_mod.received_power_vec(h_cross[su], g_own)
+
+            interf = 0.0
+            for uu in range(p.U):
+                for lu, _v in enumerate(net.user_of_uav[uu]):
+                    if uu == su and lu == lv:
+                        continue
+                    interf += rate_mod.received_power_vec(h_cross[uu], g_beams[(uu, lu)][n])
+                for lt, _k in enumerate(net.target_of_uav[uu]):
+                    interf += rate_mod.received_power_vec(h_cross[uu], i_beams[(uu, lt)][n])
+
+            R[v, n] = rate_mod.rate(signal, interf, p.sigma2)
+    return R
+
+
+def sum_rate(
+    net: Network, snap: ChannelSnapshot, g_beams: dict, i_beams: dict
+) -> float:
+    """Total system sum-rate sum_{n,u,v} tau * R_v^u[n] (paper Eq.3 objective)."""
+    R = per_user_rates(net, snap, g_beams, i_beams)
+    return float(net.p.tau * R.sum())
+
+
+def crb_table(net: Network, snap: ChannelSnapshot, i_beams: dict) -> dict:
+    """CRB(phi) per (u, local target lt, slot n) -> {(u, lt): (N,)} in [rad^2]."""
+    p = net.p
+    out: dict[tuple[int, int], np.ndarray] = {}
+    for u in range(p.U):
+        for lt, gk in enumerate(net.target_of_uav[u]):
+            arr = np.empty(p.N)
+            for n in range(p.N):
+                arr[n] = sens.crb(p, snap.A[u, gk, n], i_beams[(u, lt)][n], snap.beta[u, gk, n])
+            out[(u, lt)] = arr
+    return out
+
+
+def uav_energy(
+    net: Network, snap: ChannelSnapshot, g_beams: dict, i_beams: dict
+) -> dict[str, np.ndarray]:
+    """Per-UAV energy accounting.
+
+    Returns ``{"cs": (U, N)}`` transmit energy and ``{"fly": (U, N-1)}`` flying
+    energy over slot transitions. Sum each over slots for the per-UAV totals
+    used in constraint (8d).
+    """
+    p = net.p
+    U, N = p.U, p.N
+    cs = np.zeros((U, N))
+    for u in range(U):
+        for n in range(N):
+            tx = 0.0
+            for lu, _v in enumerate(net.user_of_uav[u]):
+                tx += float((np.abs(g_beams[(u, lu)][n]) ** 2).sum())
+            for lt, _k in enumerate(net.target_of_uav[u]):
+                tx += float((np.abs(i_beams[(u, lt)][n]) ** 2).sum())
+            cs[u, n] = en.E_cs(p, tx)
+    fly = en.trajectory_flying_energy(p, snap.traj)        # (U, N-1)
+    return {"cs": cs, "fly": fly}
