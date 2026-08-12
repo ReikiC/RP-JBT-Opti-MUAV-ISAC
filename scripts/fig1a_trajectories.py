@@ -37,13 +37,17 @@ COLORS = ["#1f77b4", "#ff7f0e", "#2ca02c"]
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--N", type=int, default=20)
+    ap.add_argument("--T", type=float, default=None,
+                    help="flight period [s]; default T=N (infeasibly tight -- the straight "
+                         "diagonal needs 566/T m/s > 20 cap when T<N~28). Pass a feasible T "
+                         "(e.g. 40) so the UAVs can actually reach the destination.")
     ap.add_argument("--episodes", type=int, default=400)
     ap.add_argument("--bf-iters", type=int, default=5)
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
 
     os.makedirs(RESULTS, exist_ok=True)
-    p = dataclasses.replace(default_params(), N=args.N, T=args.N)
+    p = dataclasses.replace(default_params(), N=args.N, T=args.T if args.T is not None else args.N)
     net = sc.sample_network(p, np.random.default_rng(args.seed))
     traj0 = sc.init_trajectory(net)
     snap = sc.compute_channels(net, traj0)
@@ -97,10 +101,14 @@ def _plot_topdown(ax, net, traj_d, traj_a):
         ax.plot(traj_a[u, :, 0], traj_a[u, :, 1], "--", color=c, label=f"UAV{u + 1} A2C")
         ax.scatter(*net.uav_start[u], marker="s", color=c, edgecolor="k", zorder=5)
         ax.scatter(*net.uav_end[u], marker="*", color=c, edgecolor="k", s=90, zorder=5)
-    ax.scatter(net.user_xy[:, 0], net.user_xy[:, 1], c="tab:gray", s=18, marker="o", label="users", zorder=4)
-    ax.scatter(net.target_xy[:, 0], net.target_xy[:, 1], c="crimson", s=22, marker="x", label="targets", zorder=4)
+        # users / targets colored by their serving (owning) UAV, so the disjoint
+        # assignment is visible: each UAV's trajectory matches its own users/targets.
+        us = net.user_xy[net.user_of_uav[u]]
+        ax.scatter(us[:, 0], us[:, 1], c=[c], s=55, marker="o", edgecolor="k", zorder=4)
+        tg = net.target_xy[net.target_of_uav[u]]
+        ax.scatter(tg[:, 0], tg[:, 1], c=[c], s=75, marker="x", linewidths=2, zorder=4)
     ax.set_xlabel("x (m)"); ax.set_ylabel("y (m)")
-    ax.set_title("2D (top-down)")
+    ax.set_title("2D — ○ users, × targets (colored by serving UAV)")
     ax.set_xlim(0, net.p.area_m); ax.set_ylim(0, net.p.area_m)
     ax.legend(fontsize=6, loc="upper right", ncol=2)
 
@@ -110,9 +118,13 @@ def _plot_3d(ax, net, traj_d, traj_a):
         c = COLORS[u % len(COLORS)]
         ax.plot(traj_d[u, :, 0], traj_d[u, :, 1], traj_d[u, :, 2], "-", color=c)
         ax.plot(traj_a[u, :, 0], traj_a[u, :, 1], traj_a[u, :, 2], "--", color=c)
+        us = net.user_xy[net.user_of_uav[u]]
+        ax.scatter(us[:, 0], us[:, 1], np.zeros(len(us)), c=[c], s=40, marker="o", edgecolor="k")
+        tg = net.target_xy[net.target_of_uav[u]]
+        ax.scatter(tg[:, 0], tg[:, 1], np.zeros(len(tg)), c=[c], s=55, marker="x", linewidths=2)
     ax.set_xlabel("x (m)"); ax.set_ylabel("y (m)"); ax.set_zlabel("altitude (m)")
-    ax.set_title("3D")
-    ax.set_zlim(*net.p.H_range)
+    ax.set_title("3D — ○ users, × targets (colored by serving UAV)")
+    ax.set_zlim(0, net.p.H_range[1])   # 0..200: ground users/targets (z=0) + full altitude band
 
 
 if __name__ == "__main__":
