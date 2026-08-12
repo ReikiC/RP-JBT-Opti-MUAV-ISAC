@@ -117,7 +117,7 @@ def bcd_solve(
             env, episodes=ddpg_episodes, seed=seed + it, eval_rate_fn=eval_fn,
             **(ddpg_kwargs or {}),
         )
-        traj = _clip_trajectory(traj_new, p)
+        traj = traj_new
 
     return BCDResult(
         traj=best["traj"], g=best["g"], i=best["i"],
@@ -157,11 +157,3 @@ def _crb_feasible_beams(net: Network, snap) -> dict:
                 arr[n] = scale * vmax
             beams[(u, lt)] = arr
     return beams
-
-
-def _clip_trajectory(traj: np.ndarray, p: Params) -> np.ndarray:
-    """Clamp UAV positions to the area box and altitude range (hard guard)."""
-    traj = traj.copy()
-    traj[..., :2] = np.clip(traj[..., :2], 0.0, p.area_m)
-    traj[..., 2] = np.clip(traj[..., 2], p.H_range[0], p.H_range[1])
-    return traj

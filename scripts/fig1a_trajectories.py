@@ -37,17 +37,15 @@ COLORS = ["#1f77b4", "#ff7f0e", "#2ca02c"]
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--N", type=int, default=20)
-    ap.add_argument("--T", type=float, default=None,
-                    help="flight period [s]; default T=N (infeasibly tight -- the straight "
-                         "diagonal needs 566/T m/s > 20 cap when T<N~28). Pass a feasible T "
-                         "(e.g. 40) so the UAVs can actually reach the destination.")
+    ap.add_argument("--T", type=float, default=60.0,
+                    help="flight period [s]; default 60 (so T=60, N=20 gives tau=3s).")
     ap.add_argument("--episodes", type=int, default=400)
     ap.add_argument("--bf-iters", type=int, default=5)
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
 
     os.makedirs(RESULTS, exist_ok=True)
-    p = dataclasses.replace(default_params(), N=args.N, T=args.T if args.T is not None else args.N)
+    p = dataclasses.replace(default_params(), N=args.N, T=args.T)
     net = sc.sample_network(p, np.random.default_rng(args.seed))
     traj0 = sc.init_trajectory(net)
     snap = sc.compute_channels(net, traj0)
