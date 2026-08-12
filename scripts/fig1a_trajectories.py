@@ -113,6 +113,8 @@ def _plot_topdown(ax, net, traj_d, traj_a):
     ax.set_xlabel("x (m)"); ax.set_ylabel("y (m)")
     ax.set_title("2D — ○ users, × targets (colored by serving UAV)")
     ax.set_xlim(0, net.p.area_m); ax.set_ylim(0, net.p.area_m)
+    ax.set_aspect("equal", adjustable="box")
+    ax.set_box_aspect(1)
     ax.legend(fontsize=6, loc="upper right", ncol=2)
 
 

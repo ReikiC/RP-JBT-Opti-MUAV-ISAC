@@ -38,6 +38,8 @@ RESULTS = os.path.join(os.path.dirname(__file__), "..", "results")
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--N", type=int, default=16)
+    ap.add_argument("--T", type=float, default=None,
+                    help="flight period [s]; default T=N (so tau=1s).")
     ap.add_argument("--max-iter", type=int, default=4)
     ap.add_argument("--bf-iters", type=int, default=5)
     ap.add_argument("--ddpg-episodes", type=int, default=100)
@@ -45,6 +47,7 @@ def main() -> None:
     args = ap.parse_args()
 
     os.makedirs(RESULTS, exist_ok=True)
+    T = args.T if args.T is not None else float(args.N)
     # Paper Fig.1(b): x-axis "CRB threshold (dB)" from -6.5 to -3 in 0.5 dB steps.
     # Given typical CRB magnitudes (~1e-6..1e-3 rad^2), these values are log10(Gamma)
     # (strict 10*log10 would give -60..-30); we follow the paper's axis labeling
@@ -54,7 +57,7 @@ def main() -> None:
 
     rate_proposed, rate_twobf, rate_bfwot = [], [], []
     for db, g in zip(db_vals, gammas):
-        p = dataclasses.replace(default_params(), Gamma=float(g), N=args.N, T=args.N)
+        p = dataclasses.replace(default_params(), Gamma=float(g), N=args.N, T=T)
         net = sc.sample_network(p, np.random.default_rng(args.seed))    # same layout per seed
         traj0 = sc.init_trajectory(net)
         print(f"=== CRB = {db:.1f} dB (Gamma = {g:.2e}) ===")
