@@ -117,7 +117,10 @@ def bcd_solve(
             env, episodes=ddpg_episodes, seed=seed + it, eval_rate_fn=eval_fn,
             **(ddpg_kwargs or {}),
         )
-        traj = traj_new
+        # Enforce the hard endpoint/box constraints by projection (paper P8:
+        # q[0]=q_I, q[N]=q_F). DDPG is only a surrogate; feasibility is the outer
+        # loop's job, not the RL reward's.
+        traj = sc.project_trajectory(net, traj_new)
 
     return BCDResult(
         traj=best["traj"], g=best["g"], i=best["i"],

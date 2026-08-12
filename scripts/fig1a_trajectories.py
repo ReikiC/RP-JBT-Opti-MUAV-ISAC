@@ -67,6 +67,11 @@ def main() -> None:
     _m, _r, traj_a2c = a2c.train_a2c(
         env, episodes=args.episodes, seed=args.seed, eval_rate_fn=rate_of
     )
+    # Enforce hard endpoint/box constraints (paper P8) by projection -- the RL
+    # surrogate is under no obligation to return to base on its own. Rates are
+    # reported on the projected (feasible) trajectories.
+    traj_ddpg = sc.project_trajectory(net, traj_ddpg)
+    traj_a2c = sc.project_trajectory(net, traj_a2c)
     print(f"DDPG rate={rate_of(traj_ddpg):.2f}  A2C rate={rate_of(traj_a2c):.2f}")
 
     fig = plt.figure(figsize=(9.5, 4.2))

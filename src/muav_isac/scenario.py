@@ -165,6 +165,34 @@ def init_trajectory(net: Network) -> np.ndarray:
     return traj
 
 
+def project_trajectory(net: Network, traj: np.ndarray) -> np.ndarray:
+    """Project a trajectory onto the hard feasibility constraints of paper P8:
+    pin the first waypoint to ``uav_start`` and the last to ``uav_end``
+    (``q[0] = q_I``, ``q[N] = q_F``), then clamp xy to the area box and altitude
+    to ``H_range``.
+
+    The endpoint correction is applied as a smooth affine warp -- the per-slot
+    displacement varies linearly from the start correction to the end correction
+    -- so the interior shape (e.g. a DDPG detour toward served users) is preserved
+    as far as possible rather than kinked. The endpoints are equalities in the
+    trajectory subproblem, so enforcing them by projection in the BCD outer loop
+    is more reliable than a soft RL penalty (which is drowned out by the dense
+    per-slot rate reward).
+    """
+    p = net.p
+    t = traj.copy()
+    N = t.shape[1]
+    w = np.linspace(0.0, 1.0, N)[:, None]             # (N, 1) interpolation weight
+    for u in range(p.U):
+        d0 = net.uav_start[u] - t[u, 0, :2]           # correction at first waypoint
+        d1 = net.uav_end[u] - t[u, -1, :2]            # correction at last waypoint
+        t[u, :, :2] += (1.0 - w) * d0 + w * d1
+        t[u, :, 2] = np.clip(t[u, :, 2], p.H_range[0], p.H_range[1])
+    t[:, :, 0] = np.clip(t[:, :, 0], 0.0, p.area_m)
+    t[:, :, 1] = np.clip(t[:, :, 1], 0.0, p.area_m)
+    return t
+
+
 # --------------------------------------------------------------------------
 # Channel snapshot for a trajectory
 # --------------------------------------------------------------------------
