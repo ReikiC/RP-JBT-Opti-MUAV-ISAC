@@ -69,8 +69,13 @@ def test_ddpg_trajectory_reasonable_rate(setup):
     env = TrajectoryEnv(net, g, i, reward_scale=10.0)
 
     def rate_of(traj):
-        s = sc.compute_channels(net, traj)
-        return sc.sum_rate(net, s, g, i)
+        # Re-point the (init-trajectory-aligned) comm beams to each candidate
+        # trajectory's own channels before scoring -- matches BCD's _eval_rate.
+        # Without this, a DDPG detour toward users is penalized by stale beams,
+        # which is exactly the behavior we want to reward.
+        h = sc.comm_channels(net, traj)
+        g_re = sc.realign_comm_beams(net, h, g)
+        return sc.sum_rate_h(net, h, g_re, i)
 
     straight = rate_of(sc.init_trajectory(net))
     _agent, _returns, best = ddpg.train_ddpg(

@@ -106,9 +106,17 @@ def sample_network(p: Params, rng: np.random.Generator) -> Network:
         for v in lst:
             serving_uav[v] = u
 
-    # UAV start (one corner) and end (opposite corner), spread by >= dmin
-    uav_start = _spread_cluster(rng, p, corner=(0.1 * p.area_m, 0.1 * p.area_m), n=U)
-    uav_end = _spread_cluster(rng, p, corner=(0.9 * p.area_m, 0.9 * p.area_m), n=U)
+    # Paper Sect.IV: "all UAVs share identical starting and destination points".
+    # All U UAVs start at one common corner and end at the opposite common corner
+    # -- this is what makes trajectory optimization pay off: the common straight
+    # line serves no single UAV's user cluster well, so each must detour to its own
+    # users and reconverge. (Per-UAV spread start/end makes each UAV's diagonal
+    # already pass through its own region, so the straight line is near-optimal
+    # and BFWOT ties proposed -- the gap in Fig.1b vanishes.)
+    start_pt = np.array([0.1 * p.area_m, 0.1 * p.area_m])
+    end_pt = np.array([0.9 * p.area_m, 0.9 * p.area_m])
+    uav_start = np.broadcast_to(start_pt, (U, 2)).copy()
+    uav_end = np.broadcast_to(end_pt, (U, 2)).copy()
 
     # fixed small-scale fading draws (one per link, reused across all slots)
     g_nlos = (rng.standard_normal((U, V, M)) + 1j * rng.standard_normal((U, V, M))) / np.sqrt(2.0)
@@ -129,23 +137,6 @@ def sample_network(p: Params, rng: np.random.Generator) -> Network:
         g_nlos=g_nlos,
         nlos_mat=nlos_mat,
     )
-
-
-def _spread_cluster(
-    rng: np.random.Generator, p: Params, corner: tuple[float, float], n: int
-) -> np.ndarray:
-    """Place ``n`` UAV start/end points near ``corner`` at least ``dmin`` apart."""
-    pts = np.empty((n, 2))
-    margin = p.dmin
-    for i in range(n):
-        for _try in range(200):
-            cand = np.array(corner) + rng.uniform(-margin, margin, size=2)
-            if all(np.hypot(*(cand - pts[j])) >= p.dmin for j in range(i)):
-                pts[i] = cand
-                break
-        else:
-            pts[i] = np.array(corner) + rng.uniform(-margin, margin, size=2)
-    return pts
 
 
 # --------------------------------------------------------------------------
